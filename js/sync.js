@@ -56,10 +56,13 @@ function mergeStates(local, remote) {
       const prev = notes.get(n.id);
       if (!prev || ts(n.updatedAt || n.createdAt) > ts(prev.updatedAt || prev.createdAt)) notes.set(n.id, n);
     }
-    log[day] = { ...newer, notes: [...notes.values()] };
+    const tests = new Map();
+    for (const t of [...(l.pregnancyTests || []), ...(r.pregnancyTests || [])]) tests.set(t.id, t);
+    log[day] = { ...newer, notes: [...notes.values()], pregnancyTests: [...tests.values()] };
   }
   for (const e of Object.values(log)) {
     if (e && Array.isArray(e.notes)) e.notes = e.notes.filter((n) => !isDeleted(`lognote:${n.id}`, n.updatedAt || n.createdAt));
+    if (e && Array.isArray(e.pregnancyTests)) e.pregnancyTests = e.pregnancyTests.filter((t) => !isDeleted(`ptest:${t.id}`, t.createdAt));
   }
   out.dailyLog = log;
 
