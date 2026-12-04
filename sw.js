@@ -1,7 +1,7 @@
 // Service worker: guarda la app en el celular para que abra SIN internet.
 // IMPORTANTE: cada vez que cambies cualquier archivo, sube el número de VERSION
 // para que los celulares descarguen la versión nueva.
-const VERSION = 'v5.1.0';
+const VERSION = 'v5.2.0';
 const CACHE = `prometido-pro-${VERSION}`;
 
 // Lógica del ciclo compartida con la app (para armar el aviso diario)
@@ -99,7 +99,7 @@ async function maybeNotify() {
   const now = new Date();
   if (now.getHours() * 60 + now.getMinutes() < h * 60 + m) return;
 
-  const b = dailyBriefing(data.config, now);
+  const b = dailyBriefing(data.config, now, data.history || []);
   await self.registration.showNotification(b.title, {
     body: b.body,
     icon: 'icons/icon-192.png',

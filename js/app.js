@@ -36,6 +36,7 @@ const DEFAULT_CONFIG = {
   periodDuration: 5,
   notifyEnabled: false,
   notifyTime: '08:30',
+  irregular: null, // null = automático según su historial; true/false = elegido en ⚙️
   updatedAt: null
 };
 
@@ -171,17 +172,31 @@ function setSyncStatus(status) {
 /* ==========================================================================
    3. Ciclo
    ========================================================================== */
-const calculateCycleState = (date = new Date()) => cycleStateFor(state.config, date);
+// ¿Ciclo irregular? Si no lo eligió en ⚙️, se decide solo: diferencia de más de 7 días entre ciclos
+function autoIrregular() {
+  const lens = cycleLengthsFrom(state.periodHistory);
+  return lens.length >= 2 && Math.max(...lens) - Math.min(...lens) > 7;
+}
+function isIrregular() {
+  return typeof state.config.irregular === 'boolean' ? state.config.irregular : autoIrregular();
+}
+function effectiveConfig() {
+  return { ...state.config, irregular: isIrregular() };
+}
+const calculateCycleState = (date = new Date()) => cycleStateFor(effectiveConfig(), date, state.periodHistory);
 
 function cycleGaps() {
   const h = state.periodHistory;
   const gaps = [];
   for (let i = 1; i < h.length; i++) {
     const len = daysBetween(h[i - 1], parseISODate(h[i]));
-    if (len >= 15 && len <= 60) gaps.push({ start: h[i - 1], end: h[i], len });
+    if (len >= 15 && len <= LONG_CYCLE_MAX) gaps.push({ start: h[i - 1], end: h[i], len });
   }
   return gaps;
 }
+
+// Fecha (Date) en la que cae un día de ciclo contado desde la última regla
+const cycleDayDate = (n) => addDays(parseISODate(state.config.lastPeriodDate), n - 1);
 
 function averageCycleFromHistory() {
   const gaps = cycleGaps().filter((g) => g.len >= 20 && g.len <= 45).slice(-6);
@@ -197,16 +212,14 @@ function updateDashboard() {
   const p = s.phase;
 
   $('badgeFiancéeName').textContent = `${state.config.partnerLabel}: ${state.config.fiancéeName}`;
-  $('badgeCycleDay').textContent = `Día ${s.dayInCycle} de ${s.cycleLen}`;
-  $('badgeNextPeriod').textContent = s.daysToNextPeriod === 1
-    ? '🩸 Regla prevista: mañana'
-    : `🩸 Próxima regla en ${s.daysToNextPeriod} días`;
+  $('badgeCycleDay').textContent = s.isLate ? `Día ${s.dayInCycle} · esperado ${s.cycleLen}` : `Día ${s.dayInCycle} de ${s.cycleLen}`;
+  $('badgeNextPeriod').textContent = nextPeriodText(s);
 
   const shield = $('statusShield');
   shield.textContent = p.shield;
   shield.className = `text-xs font-semibold px-2.5 py-1 rounded-full border ${p.shieldClass}`;
 
-  $('phaseTitle').textContent = p.title;
+  $('phaseTitle').textContent = s.phaseUncertain ? `${p.title} — probable` : p.title;
   $('phaseSubtitle').textContent = `${p.alias} — ${p.summary}`;
   $('statBattery').textContent = p.battery;
   $('statSensitivity').textContent = p.sensitivity;
@@ -220,6 +233,7 @@ function updateDashboard() {
     el.textContent = from === to ? `Día ${from}` : `Días ${from}-${to}`;
   });
 
+  renderWaitCard(s);
   renderMissions();
   renderDailyLog();
   renderCalendar();
@@ -227,6 +241,139 @@ function updateDashboard() {
   renderTranslation();
   runSimulation();
   renderStats();
+}
+
+/* ---------- Regla retrasada / ciclo irregular ---------- */
+function nextPeriodText(s) {
+  if (s.isLate) {
+    if (s.lateLevel === 'window') return s.irregular ? `⏳ Aún no llega · dentro de su rango (hasta el día ${s.window.latest + 1})` : '⏳ Hoy era el día previsto · aún no llega';
+    return `⏰ Regla retrasada ${s.daysLate} día${s.daysLate === 1 ? '' : 's'}`;
+  }
+  if (isIrregular()) {
+    const from = cycleDayDate(Math.max(s.dayInCycle + 1, s.window.earliest + 1));
+    const to = cycleDayDate(s.window.latest + 1);
+    return from >= to ? `🩸 Puede llegar hacia el ${formatShortDate(to)}` : `🩸 Puede llegar entre el ${formatShortDate(from)} y el ${formatShortDate(to)}`;
+  }
+  return s.daysToNextPeriod === 1 ? '🩸 Regla prevista: mañana' : `🩸 Próxima regla en ${s.daysToNextPeriod} días`;
+}
+
+const PTEST_RESULTS = {
+  negative: { label: '➖ Negativa', cls: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200' },
+  positive: { label: '➕ Positiva', cls: 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300' },
+  pending: { label: '⏳ Pendiente', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300' },
+  unclear: { label: '❔ No concluyente', cls: 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300' }
+};
+
+function allPregnancyTests() {
+  return Object.entries(state.dailyLog)
+    .flatMap(([iso, e]) => (e.pregnancyTests || []).map((t) => ({ ...t, iso })))
+    .sort((a, b) => (a.iso + a.createdAt).localeCompare(b.iso + b.createdAt));
+}
+
+function renderWaitCard(s) {
+  const card = $('waitCard');
+  if (!s.isLate) { card.classList.add('hidden'); return; }
+  card.classList.remove('hidden');
+  const name = state.config.fiancéeName || 'Ella';
+  const expected = cycleDayDate(s.cycleLen + 1);
+  const headline = {
+    window: `⏳ La regla de ${name} aún no llega`,
+    late: `⏰ Regla retrasada ${s.daysLate} día${s.daysLate === 1 ? '' : 's'}`,
+    long: `⏰ ${s.dayInCycle - 1} días desde su última regla`
+  }[s.lateLevel];
+  const lens = cycleLengthsFrom(state.periodHistory);
+  const context = {
+    window: s.irregular
+      ? `Hoy es el día ${s.dayInCycle}. Para su ciclo todavía es normal: sus ciclos registrados duran de ${s.window.earliest} a ${s.window.latest} días.`
+      : `Hoy era el día previsto según su ciclo de ${s.cycleLen} días. Uno o dos días de diferencia son normales.`,
+    late: lens.length
+      ? `Hoy es el día ${s.dayInCycle}. Su ciclo más largo registrado fue de ${Math.max(...lens)} días. La esperábamos hacia el ${formatShortDate(expected)}.`
+      : `Hoy es el día ${s.dayInCycle}. Con un ciclo de ${s.cycleLen} días la esperábamos el ${formatShortDate(expected)}. Registrar cada regla ayudará a conocer su patrón real.`,
+    long: 'Lleva bastante tiempo sin regla. Con ciclos irregulares pasa, pero es buen momento para que ella lo comente con su ginecóloga (y a los 90 días, sin falta).'
+  }[s.lateLevel];
+
+  const today = todayISO();
+  const todayLog = state.dailyLog[today] || {};
+  const tests = allPregnancyTests();
+  const lastTest = tests[tests.length - 1];
+  const sinceLast = tests.filter((t) => t.iso >= state.config.lastPeriodDate);
+
+  $('waitHeadline').textContent = headline;
+  $('waitContext').textContent = context;
+  $('waitCheckedToday').classList.toggle('hidden', !todayLog.noPeriod);
+  $('waitNotYetBtn').classList.toggle('hidden', !!todayLog.noPeriod);
+  $('waitPeriodDate').value = today;
+  $('waitPeriodDate').max = today;
+  $('waitPeriodDate').min = toISODate(addDays(parseISODate(state.config.lastPeriodDate), 1));
+  $('waitLastTest').innerHTML = sinceLast.length
+    ? `🧪 Última prueba: <strong>${PTEST_RESULTS[lastTest.result].label}</strong> (${formatShortDate(parseISODate(lastTest.iso))}) · ${sinceLast.length} en este ciclo`
+    : '🧪 Sin pruebas registradas en este ciclo.';
+  card.className = `rounded-2xl p-4 sm:p-5 shadow-sm border space-y-3 ${
+    s.lateLevel === 'window'
+      ? 'bg-sky-50/90 dark:bg-sky-950/30 border-sky-200 dark:border-sky-900/60'
+      : 'bg-amber-50/90 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900/60'
+  }`;
+}
+
+function markNotYet() {
+  updateLogFor(todayISO(), { noPeriod: true });
+  playChime('pop');
+  showToast('Anotado: hoy todavía no le ha bajado');
+  updateDashboard();
+}
+
+function registerLatePeriod() {
+  const iso = $('waitPeriodDate').value;
+  if (!parseISODate(iso)) return;
+  logPeriodOn(iso);
+}
+
+function addPregnancyTest(result, iso = toISODate(logDate)) {
+  const e = state.dailyLog[iso] || {};
+  const tests = (e.pregnancyTests || []).slice();
+  const when = iso === todayISO() ? new Date() : new Date(parseISODate(iso).getFullYear(), parseISODate(iso).getMonth(), parseISODate(iso).getDate(), 12);
+  tests.push({ id: `pt_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, result, createdAt: when.toISOString() });
+  updateLogFor(iso, { pregnancyTests: tests });
+  playChime('success');
+  showToast(`🧪 Prueba anotada: ${PTEST_RESULTS[result].label}`);
+  updateDashboard();
+}
+
+function deletePregnancyTest(id, iso = toISODate(logDate)) {
+  const e = state.dailyLog[iso] || {};
+  if (!confirm('¿Borrar esta prueba?')) return;
+  updateLogFor(iso, { pregnancyTests: (e.pregnancyTests || []).filter((t) => t.id !== id) });
+  state.tombstones[`ptest:${id}`] = nowISO();
+  updateDashboard();
+}
+
+function openLateInfo() {
+  openGenericModal('🧭', 'Retraso de la regla: guía rápida', `
+    <div class="space-y-2 text-left text-xs leading-relaxed">
+      ${listBlock('🔎 Causas frecuentes de un retraso', [
+        'Variaciones hormonales (más aún si su ciclo ya es irregular, por ejemplo con SOP o tiroides).',
+        'Estrés, poco descanso, viajes o cambios de horario.',
+        'Enfermedad reciente, medicamentos o cambios de anticonceptivo.',
+        'Cambios de peso, dieta o mucho ejercicio.',
+        'Embarazo.'
+      ], 'amber')}
+      ${listBlock('🧪 Sobre la prueba de embarazo', [
+        'Es más fiable a partir del primer día de retraso (mejor con la primera orina de la mañana).',
+        'Si sale negativa y la regla sigue sin llegar, se puede repetir a los 3–7 días.',
+        'Anota cada prueba aquí para no perder la cuenta.'
+      ], 'emerald')}
+      ${listBlock('🩺 Cuándo consultar con su ginecóloga', [
+        'Si pasan 90 días sin regla (o antes, si ella lo prefiere).',
+        'Prueba positiva, para empezar el control.',
+        'Dolor fuerte, sangrado muy abundante o mareos.'
+      ], 'rose')}
+      ${listBlock('💍 Cómo acompañarla', [
+        'No le preguntes a diario "¿ya te bajó?": la app lleva la cuenta por ti.',
+        'Valida cómo se siente, sea cual sea el resultado que esperen.',
+        'Ofrécete a comprar la prueba o acompañarla al médico, sin presionar.'
+      ], 'emerald')}
+      <p class="text-[11px] text-slate-500">Información general; no sustituye la consulta médica.</p>
+    </div>`);
 }
 
 /* ---------- Misiones (3 al día, rotan cada día) ---------- */
@@ -345,9 +492,13 @@ function currentLog() {
 }
 
 function updateLog(patch) {
-  const key = toISODate(logDate);
+  updateLogFor(toISODate(logDate), patch);
+}
+
+function updateLogFor(key, patch) {
   const entry = { symptoms: [], ...(state.dailyLog[key] || {}), ...patch, updatedAt: nowISO() };
-  const empty = !entry.flow && !entry.energy && !(entry.moods || []).length && !entry.symptoms.length && !(entry.notes || []).length;
+  const empty = !entry.flow && !entry.energy && !entry.noPeriod && !(entry.moods || []).length && !entry.symptoms.length &&
+    !(entry.notes || []).length && !(entry.pregnancyTests || []).length;
   if (empty) delete state.dailyLog[key];
   else state.dailyLog[key] = entry;
   Store.save();
@@ -380,6 +531,19 @@ function renderDailyLog() {
   $('logSymptoms').innerHTML = Object.entries(SYMPTOMS).map(([k, l]) => chip(sym.includes(k), l, `data-log-symptom="${k}"`)).join('');
   renderLogNotes(entry);
 
+  // Sin regla todavía (solo en días de espera/retraso) y pruebas de embarazo
+  const cs = calculateCycleState(logDate);
+  $('logNoPeriodWrap').classList.toggle('hidden', !cs.isLate);
+  $('logNoPeriod').innerHTML = chip(!!entry.noPeriod, '⏳ Sin regla todavía', 'data-log-noperiod="1"');
+  const tests = entry.pregnancyTests || [];
+  $('logTestsList').innerHTML = tests.map((t) => `
+    <span class="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-1 rounded-lg ${PTEST_RESULTS[t.result].cls}">
+      ${timeOf(t.createdAt)} · ${PTEST_RESULTS[t.result].label}
+      <button type="button" data-ptest-delete="${t.id}" class="opacity-60 hover:opacity-100 px-0.5" aria-label="Borrar prueba">✕</button>
+    </span>`).join('');
+  $('logTestsCount').textContent = tests.length ? `(${tests.length})` : '';
+  if (cs.isLate || tests.length) $('logTestsDetails').open = true;
+
   // Sugerencia: si registra sangrado lejos de la fecha prevista, ofrece reiniciar el ciclo
   const suggest = BLEEDING_FLOWS.includes(entry.flow) && s.phase.id !== 'winter' && !state.periodHistory.includes(iso);
   $('logPeriodSuggest').classList.toggle('hidden', !suggest);
@@ -396,6 +560,9 @@ function onLogClick(e) {
     updateLog({ moods: [...set] });
   } else if (b.dataset.lognoteEdit) return startEditLogNote(b.dataset.lognoteEdit);
   else if (b.dataset.lognoteDelete) return deleteLogNote(b.dataset.lognoteDelete);
+  else if (b.dataset.logNoperiod) updateLog({ noPeriod: !entry.noPeriod });
+  else if (b.dataset.ptestAdd) return addPregnancyTest(b.dataset.ptestAdd);
+  else if (b.dataset.ptestDelete) return deletePregnancyTest(b.dataset.ptestDelete);
   else if (b.dataset.logEnergy) updateLog({ energy: entry.energy === +b.dataset.logEnergy ? null : +b.dataset.logEnergy });
   else if (b.dataset.logSymptom) {
     const sym = new Set(entry.symptoms || []);
@@ -492,22 +659,23 @@ function deleteLogNote(id) {
 // Todas las notas de todos los días, de la más reciente a la más antigua
 function openAllLogNotes() {
   const days = Object.entries(state.dailyLog)
-    .filter(([, e]) => (e.notes || []).length)
+    .filter(([, e]) => (e.notes || []).length || (e.pregnancyTests || []).length)
     .sort(([a], [b]) => b.localeCompare(a));
-  const total = days.reduce((acc, [, e]) => acc + e.notes.length, 0);
+  const total = days.reduce((acc, [, e]) => acc + (e.notes || []).length, 0);
   const html = days.length ? `
     <p class="text-[11px] text-slate-500 mb-2">${total} nota${total === 1 ? '' : 's'} en ${days.length} día${days.length === 1 ? '' : 's'}.</p>
     <input id="allNotesSearch" type="search" placeholder="🔎 Buscar en las notas…" class="w-full p-2.5 mb-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs">
     <div id="allNotesList" class="space-y-3 text-left">${days.map(([iso, e]) => {
       const d = parseISODate(iso);
       const ph = historicalPhase(iso, d);
-      const notes = e.notes.slice().sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+      const notes = (e.notes || []).slice().sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
       return `<div class="all-notes-day space-y-1.5">
         <button type="button" data-action="edit-log" data-date="${iso}" class="w-full flex items-center justify-between gap-2 text-left">
           <strong class="text-xs capitalize text-slate-800 dark:text-slate-100">${formatLongDate(d)}</strong>
           <span class="text-[10px] text-slate-400 whitespace-nowrap">${PHASE_EMOJI[ph]} ${PHASE_SHORT[ph]} ›</span>
         </button>
         ${(e.moods || []).length ? `<p class="text-[11px] text-slate-500">${e.moods.map((m) => MOODS[m]).filter(Boolean).join(' · ')}</p>` : ''}
+        ${(e.pregnancyTests || []).map((t) => `<p class="all-note text-[11px] font-bold"><span class="px-2 py-0.5 rounded-md ${PTEST_RESULTS[t.result].cls}">🧪 ${timeOf(t.createdAt)} · Prueba ${PTEST_RESULTS[t.result].label}</span></p>`).join('')}
         ${notes.map((n) => `<div class="all-note p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex gap-2">
           <span class="text-[10px] font-mono text-slate-400 pt-0.5">${timeOf(n.createdAt)}</span>
           <p class="text-xs whitespace-pre-line break-words">${escapeHTML(n.text)}</p>
@@ -560,6 +728,10 @@ function renderCalendar() {
   const todayStr = todayISO();
   const selectedStr = toISODate(selectedCalendarDate);
   const logged = new Set(state.periodHistory);
+  // Ventana probable de llegada (solo si el ciclo es irregular y aún no hay retraso)
+  const now = calculateCycleState(new Date());
+  const winFrom = !now.isLate && isIrregular() ? toISODate(cycleDayDate(now.window.earliest + 1)) : null;
+  const winTo = winFrom ? toISODate(cycleDayDate(now.window.latest + 1)) : null;
 
   for (let day = 1; day <= daysInMonth; day++) {
     const d = new Date(year, month, day);
@@ -567,21 +739,30 @@ function renderCalendar() {
     const cs = calculateCycleState(d);
     const isToday = iso === todayStr;
     const isSelected = iso === selectedStr;
-    const hasLog = !!state.dailyLog[iso];
+    const entry = state.dailyLog[iso];
+    const hasLog = !!entry;
+    const hasTest = !!(entry && (entry.pregnancyTests || []).length);
+    const inWindow = winFrom && iso >= winFrom && iso <= winTo && iso > todayStr;
+    // Días futuros durante un retraso: no se pueden predecir hasta que llegue la regla
+    const label = cs.isLate ? (cs.isFuture ? '¿?' : cs.lateLevel === 'window' ? 'Espera' : 'Retraso') : PHASE_SHORT[cs.phase.id];
+    const icon = logged.has(iso) ? '📍' : hasTest ? '🧪' : cs.isLate ? (cs.isFuture ? '·' : cs.lateLevel === 'window' ? '⏳' : '⏰') : PHASE_EMOJI[cs.phase.id];
+    const colors = cs.isLate
+      ? `${cs.isFuture ? 'border-dashed opacity-60 ' : ''}${cs.lateLevel === 'window' ? 'bg-sky-50 dark:bg-sky-950/30 border-sky-300 dark:border-sky-800 text-sky-800 dark:text-sky-200' : 'bg-slate-100 dark:bg-slate-800/60 border-amber-400 dark:border-amber-700 text-slate-700 dark:text-slate-200'}`
+      : CAL_COLORS[cs.phase.id];
 
     const cell = document.createElement('button');
     cell.type = 'button';
-    cell.setAttribute('aria-label', `${day} de ${MONTH_NAMES[month]}, día ${cs.dayInCycle} del ciclo, ${PHASE_SHORT[cs.phase.id]}${hasLog ? ', con bitácora' : ''}`);
-    cell.className = `relative h-14 sm:h-16 p-1 rounded-xl border flex flex-col justify-between items-center transition-all active:scale-95 touch-manipulation ${CAL_COLORS[cs.phase.id]} ${
-      isToday ? 'ring-2 ring-rose-500 shadow-md font-extrabold' : ''
-    } ${isSelected && !isToday ? 'ring-2 ring-slate-500 dark:ring-slate-300' : ''}`;
+    cell.setAttribute('aria-label', `${day} de ${MONTH_NAMES[month]}, día ${cs.dayInCycle} del ciclo, ${label}${inWindow ? ', posible llegada de la regla' : ''}${hasLog ? ', con bitácora' : ''}`);
+    cell.className = `relative h-14 sm:h-16 p-1 rounded-xl border flex flex-col justify-between items-center transition-all active:scale-95 touch-manipulation ${colors} ${
+      inWindow ? 'outline outline-2 outline-dashed outline-rose-400 outline-offset-[-3px]' : ''
+    } ${isToday ? 'ring-2 ring-rose-500 shadow-md font-extrabold' : ''} ${isSelected && !isToday ? 'ring-2 ring-slate-500 dark:ring-slate-300' : ''}`;
     cell.innerHTML = `
       <div class="w-full flex items-center justify-between text-[10px]">
         <span class="font-bold">${day}</span>
         <span class="text-[9px] font-mono opacity-70">D${cs.dayInCycle}</span>
       </div>
-      <span class="text-xs sm:text-sm">${logged.has(iso) ? '📍' : PHASE_EMOJI[cs.phase.id]}</span>
-      <span class="text-[8px] uppercase font-bold tracking-tighter truncate w-full text-center">${isToday ? '★ Hoy' : PHASE_SHORT[cs.phase.id]}</span>
+      <span class="text-xs sm:text-sm">${icon}</span>
+      <span class="text-[8px] uppercase font-bold tracking-tighter truncate w-full text-center">${isToday ? '★ Hoy' : label}</span>
       ${hasLog ? '<span class="absolute bottom-0.5 right-1 w-1.5 h-1.5 rounded-full bg-slate-700 dark:bg-slate-200"></span>' : ''}`;
     cell.addEventListener('click', () => { selectedCalendarDate = d; renderCalendar(); });
     grid.appendChild(cell);
@@ -603,6 +784,8 @@ function renderSelectedDay() {
     if ((log.moods || []).length) parts.push(`Ánimo: ${log.moods.map((m) => MOODS[m]).filter(Boolean).join(', ')}`);
     if (log.energy) parts.push(`Energía: ${ENERGY_OPTIONS[log.energy - 1][2]}`);
     if (log.symptoms && log.symptoms.length) parts.push(log.symptoms.map((k) => SYMPTOMS[k]).filter(Boolean).join(', '));
+    if (log.noPeriod) parts.push('⏳ Sin regla todavía');
+    (log.pregnancyTests || []).forEach((t) => parts.push(`🧪 Prueba ${PTEST_RESULTS[t.result].label}`));
     logHtml = `<div class="mt-2 p-2.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
       <strong class="block text-[10px] uppercase text-slate-400 mb-0.5">📝 Bitácora de ese día</strong>
       <p>${escapeHTML(parts.join(' · '))}</p>${(log.notes || []).map((n) => `<p class="mt-1 italic"><span class="not-italic font-mono text-[10px] text-slate-400">${timeOf(n.createdAt)}</span> "${escapeHTML(n.text)}"</p>`).join('')}
@@ -629,6 +812,7 @@ function renderSelectedDay() {
         <p><strong>Consejo de prometido:</strong> ${p.goldenRule}</p>
       </div>
     </div>
+    ${s.isLate ? `<p class="mt-2 p-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 text-[11px]">${s.lateLevel === 'window' ? '⏳ Día de espera: todavía dentro de su rango habitual.' : `⏰ Día de retraso (${s.daysLate} día${s.daysLate === 1 ? '' : 's'}). La fase real no se puede saber hasta que llegue la regla.`}</p>` : ''}
     ${logHtml}
     ${isFuture ? '' : `<button type="button" data-action="edit-log" data-date="${iso}" class="mt-2 w-full py-2 rounded-xl text-xs font-bold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-rose-700 dark:text-rose-300 hover:border-rose-300">📝 ${log ? 'Editar' : 'Registrar'} bitácora de este día</button>`}`;
 }
@@ -785,6 +969,12 @@ function runSimulation() {
   if (!target) return;
   const s = calculateCycleState(target);
   const p = s.phase;
+  if (s.isLate) {
+    $('simResultCard').innerHTML = `
+      <h4 class="font-extrabold text-sm text-slate-800 dark:text-slate-100">⏳ No se puede predecir todavía</h4>
+      <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">La regla de este ciclo aún no ha llegado, así que las fechas futuras dependen de cuándo llegue. Cuando la registres con "🩸 Le bajó hoy", la calculadora volverá a funcionar.</p>`;
+    return;
+  }
   $('simResultCard').innerHTML = `
     <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-700">
       <div>
@@ -836,16 +1026,20 @@ function renderStats() {
   const min = lens.length ? Math.min(...lens) : null;
   const max = lens.length ? Math.max(...lens) : null;
   const spread = lens.length >= 2 ? max - min : null;
-  const regularity = spread === null ? '—' : spread <= 4 ? '✅ Regular' : spread <= 8 ? '〰️ Algo irregular' : '⚠️ Irregular';
+  const regularity = spread === null ? '—' : spread <= 4 ? '✅ Regular' : spread <= 8 ? '〰️ Algo irregular' : `⚠️ Irregular (${min} a ${max} días)`;
+  const cur = calculateCycleState(new Date());
+  const tests = allPregnancyTests().filter((t) => t.iso >= state.config.lastPeriodDate);
   const bleeds = state.periodHistory.map(bleedingDaysFor).filter((n) => n > 0);
   const avgBleed = bleeds.length ? (bleeds.reduce((a, b) => a + b, 0) / bleeds.length).toFixed(1) : null;
   const done = totalMissionsDone();
 
   $('statsTiles').innerHTML = [
+    statTile('Ciclo actual', `Día ${cur.dayInCycle}`, cur.isLate ? (cur.lateLevel === 'window' ? '⏳ en espera, dentro de su rango' : `⏰ +${cur.daysLate} día${cur.daysLate === 1 ? '' : 's'} de retraso`) : `esperado: ${cur.cycleLen} días`),
     statTile('Ciclo promedio', avg ? `${avg} días` : '—', avg ? `${lens.length} ciclo${lens.length === 1 ? '' : 's'} medido${lens.length === 1 ? '' : 's'}` : 'Registra 2 reglas'),
     statTile('Rango', lens.length ? `${min}–${max} días` : '—', regularity),
     statTile('Días de sangrado', avgBleed ? `${avgBleed}` : '—', avgBleed ? 'promedio según bitácora' : 'Registra el flujo a diario'),
-    statTile('Misiones cumplidas', `${done}`, `${done * 50} pts de prometido`)
+    statTile('Misiones cumplidas', `${done}`, `${done * 50} pts de prometido`),
+    statTile('Pruebas de embarazo', `${tests.length}`, tests.length ? `última: ${PTEST_RESULTS[tests[tests.length - 1].result].label}` : 'en este ciclo')
   ].join('');
 
   renderCycleChart(gaps, avg);
@@ -867,7 +1061,7 @@ function renderCycleChart(gaps, avg) {
   const y = (v) => padT + (H - padT - padB) * (1 - (v - yMin) / (yMax - yMin));
   const slot = (W - padL) / data.length;
   const bw = Math.min(26, slot - 4);
-  const ticks = [20, 25, 30, 35, 40].filter((t) => t > yMin && t < yMax);
+  const ticks = (yMax - yMin > 30 ? [20, 30, 40, 50, 60, 70, 80, 90] : [20, 25, 30, 35, 40, 45]).filter((t) => t > yMin && t < yMax);
 
   const bars = data.map((d, i) => {
     const x = padL + i * slot + (slot - bw) / 2;
@@ -915,13 +1109,7 @@ function renderCycleChart(gaps, avg) {
 // Fase REAL de un día pasado: se calcula desde la regla registrada anterior a ese día
 // (y con la duración real de ese ciclo si ya terminó), no proyectando el ciclo actual.
 function historicalPhase(iso, d) {
-  const h = state.periodHistory;
-  let i = -1;
-  for (let k = 0; k < h.length; k++) if (h[k] <= iso) i = k;
-  if (i < 0) return calculateCycleState(d).phase.id;
-  const len = i + 1 < h.length ? daysBetween(h[i], parseISODate(h[i + 1])) : state.config.cycleLength;
-  const cfg = { ...state.config, lastPeriodDate: h[i], cycleLength: len >= 20 && len <= 45 ? len : state.config.cycleLength };
-  return cycleStateFor(cfg, d).phase.id;
+  return calculateCycleState(d).phase.id;
 }
 
 // Síntomas y ánimo más frecuentes por fase (según la bitácora)
@@ -1097,6 +1285,10 @@ function triggerEmergencyAction(type) {
 function openConfigModal() {
   $('cfgFiancéeName').value = state.config.fiancéeName || '';
   $('cfgPartnerLabel').value = state.config.partnerLabel;
+  $('cfgIrregular').checked = isIrregular();
+  $('cfgIrregularHint').textContent = typeof state.config.irregular === 'boolean'
+    ? 'Elegido por ti.'
+    : (autoIrregular() ? 'Activado automáticamente: sus ciclos registrados varían más de 7 días.' : 'Se activa solo si sus ciclos varían más de 7 días.');
   $('cfgLastPeriodDate').value = state.config.lastPeriodDate || todayISO();
   $('cfgLastPeriodDate').max = todayISO();
   $('cfgCycleLength').value = state.config.cycleLength || 28;
@@ -1140,6 +1332,7 @@ function saveConfiguration(e) {
   Object.assign(state.config, {
     fiancéeName: $('cfgFiancéeName').value.trim() || 'Mi Prometida',
     partnerLabel: $('cfgPartnerLabel').value,
+    irregular: $('cfgIrregular').checked === autoIrregular() && typeof state.config.irregular !== 'boolean' ? null : $('cfgIrregular').checked,
     lastPeriodDate: dateVal,
     cycleLength: cycleVal >= 20 && cycleVal <= 45 ? cycleVal : 28,
     periodDuration: periodVal >= 2 && periodVal <= 10 ? periodVal : 5,
@@ -1253,9 +1446,12 @@ function exportCycleToICal() {
       'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsEscape(summary)}`, 'TRIGGER:-PT15H', 'END:VALARM',
       'END:VEVENT');
   };
-  const currentCycleIdx = Math.max(0, Math.floor(daysBetween(state.config.lastPeriodDate, new Date()) / cycleLen));
+  const late = calculateCycleState(new Date()).isLate;
+  // Si hay retraso, se asume (solo para el calendario) que la regla llega mañana
+  const anchor = late ? addDays(new Date(), 1) : start;
+  const currentCycleIdx = late ? 0 : Math.max(0, Math.floor(daysBetween(state.config.lastPeriodDate, new Date()) / cycleLen));
   for (let i = currentCycleIdx; i < currentCycleIdx + 6; i++) {
-    const c = addDays(start, i * cycleLen);
+    const c = addDays(anchor, i * cycleLen);
     const key = ymd(c);
     addEvent(`period-${key}`, c, addDays(c, ranges.winter[1]),
       `🩸 ${name}: Regla prevista (Invierno)`, 'Modo manta, agua caliente y chocolates. Cero decisiones difíciles.');
@@ -1281,7 +1477,7 @@ async function publishStateForWorker() {
   try {
     if (!('caches' in window)) return;
     const cache = await caches.open(SW_DATA_CACHE);
-    await cache.put('./__state.json', new Response(JSON.stringify({ config: state.config }), { headers: { 'Content-Type': 'application/json' } }));
+    await cache.put('./__state.json', new Response(JSON.stringify({ config: effectiveConfig(), history: state.periodHistory }), { headers: { 'Content-Type': 'application/json' } }));
   } catch (e) { /* sin caché */ }
 }
 
@@ -1337,7 +1533,7 @@ async function registerPeriodicSync() {
 
 async function showBriefingNotification(test = false) {
   const reg = await navigator.serviceWorker.ready;
-  const b = dailyBriefing(state.config);
+  const b = dailyBriefing(effectiveConfig(), new Date(), state.periodHistory);
   await reg.showNotification(test ? `${b.title} (prueba)` : b.title, {
     body: b.body,
     icon: 'icons/icon-192.png',
@@ -1624,6 +1820,14 @@ function bindEvents() {
   on('logNoteAddBtn', 'click', saveLogNote);
   on('logNoteCancelBtn', 'click', () => { cancelEditLogNote(); $('logText').value = ''; renderLogNotes(currentLog()); });
   on('viewAllLogNotesBtn', 'click', openAllLogNotes);
+  on('waitNotYetBtn', 'click', markNotYet);
+  on('waitRegisterBtn', 'click', registerLatePeriod);
+  on('waitInfoBtn', 'click', openLateInfo);
+  on('waitTestBtn', 'click', () => {
+    setLogDate(new Date());
+    $('logTestsDetails').open = true;
+    $('logTestsDetails').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  });
   on('logPeriodSuggestBtn', 'click', () => logPeriodOn(toISODate(logDate)));
 
   // Notificaciones
